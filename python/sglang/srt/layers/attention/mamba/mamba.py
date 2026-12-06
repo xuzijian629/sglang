@@ -33,7 +33,7 @@ from sglang.srt.model_loader.weight_utils import (
     sharded_weight_loader,
 )
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu, is_xpu
+from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu
 
 # ROCm uses the same imports: causal_conv1d.py falls back to the Triton kernels there.
 if is_cuda() or is_hip():
@@ -49,10 +49,11 @@ if is_cuda() or is_hip():
     )
 elif is_npu():
     from sgl_kernel_npu.operators.mamba import causal_conv1d_fn, causal_conv1d_update
-elif is_xpu():
-    # XPU has no native causal_conv1d kernel yet; use the portable Triton
-    # implementation for both the "native" and the "_triton" entry points so
-    # `causal_conv1d_fn` / `causal_conv1d_fn_triton` are always bound on XPU.
+else:
+    # XPU, CPU, and out-of-tree platforms have no compiled CUDA/NPU
+    # causal_conv1d kernel; route both entry points through the BaseFusedOp
+    # wrappers in causal_conv1d_triton (Triton on XPU, registered OOT override
+    # or pure-PyTorch forward_native on OOT platforms).
     from sglang.kernels.ops.mamba.causal_conv1d_triton import (
         causal_conv1d_fn as causal_conv1d_fn,
     )

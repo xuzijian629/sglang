@@ -9,6 +9,7 @@ import logging
 from typing import Callable, List, Optional, Union
 
 import torch
+import torch.nn.functional as F
 import triton
 import triton.language as tl
 
@@ -703,6 +704,167 @@ def _flydsl_beats_triton(x: torch.Tensor) -> bool:
     return x.numel() >= min_numel
 
 
+def _causal_conv1d_fn_native(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Union[torch.Tensor, None] = None,
+    conv_states: Optional[torch.Tensor] = None,
+    query_start_loc: Optional[torch.Tensor] = None,
+    seq_lens_cpu: Optional[List[int]] = None,
+    cache_indices: Optional[torch.Tensor] = None,
+    has_initial_state: Optional[torch.Tensor] = None,
+    activation: Optional[str] = "silu",
+    pad_slot_id: int = PAD_SLOT_ID,
+    validate_data: bool = False,
+    block_table: Optional[torch.Tensor] = None,
+    output_split_size: int = 0,
+    **kwargs,
+) -> torch.Tensor:
+    """Pure-PyTorch reference implementation of ``causal_conv1d_fn``.
+
+    Supports 2D varlen ``(dim, cu_seqlen)`` and 3D ``(batch, dim, seqlen)``
+    inputs, in-place ``conv_states`` read/update indexed by ``cache_indices``,
+    per-sequence ``has_initial_state``, ``pad_slot_id`` skipping, optional
+    SiLU/Swish activation, and ``output_split_size`` plane splitting.
+    """
+    if isinstance(activation, bool):
+        activation = "silu" if activation else None
+    if activation not in (None, "silu", "swish"):
+        raise ValueError(f"Unsupported activation: {activation!r}")
+    use_silu = activation in ("silu", "swish")
+
+    dim, width = weight.shape
+    state_len = width - 1
+
+    if output_split_size and (output_split_size < 0 or dim % output_split_size):
+        raise ValueError("output_split_size must be positive and divide dim")
+
+    weight_f32 = weight.to(torch.float32).unsqueeze(1)
+    bias_f32 = bias.to(torch.float32) if bias is not None else None
+
+    def _run_sequence(
+        x_seq: torch.Tensor,
+        slot: int,
+        use_init: bool,
+    ) -> torch.Tensor:
+        seqlen = x_seq.shape[-1]
+        if state_len > 0:
+            state_dtype = conv_states.dtype if conv_states is not None else x.dtype
+            if use_init:
+                init_state = conv_states[slot, :, :state_len].clone()
+            else:
+                init_state = torch.zeros(
+                    (dim, state_len), dtype=state_dtype, device=x.device
+                )
+            x_padded_f32 = torch.cat(
+                [init_state.to(torch.float32), x_seq.to(torch.float32)], dim=-1
+            )
+        else:
+            init_state = None
+            x_padded_f32 = x_seq.to(torch.float32)
+
+        y = F.conv1d(
+            x_padded_f32.unsqueeze(0),
+            weight_f32,
+            bias_f32,
+            padding=0,
+            groups=dim,
+        ).squeeze(0)
+        if use_silu:
+            y = F.silu(y)
+
+        if conv_states is not None and state_len > 0:
+            if seqlen >= state_len:
+                new_state = x_seq[:, -state_len:].to(conv_states.dtype)
+            else:
+                new_state = torch.cat(
+                    [init_state[:, seqlen:], x_seq.to(conv_states.dtype)], dim=-1
+                )
+            conv_states[slot, :, :state_len].copy_(new_state)
+
+        return y.to(x.dtype)
+
+    if x.dim() == 2:
+        x_dim, cu_seqlen = x.shape
+        if validate_data:
+            assert x_dim == dim
+            assert query_start_loc is not None and query_start_loc.dim() == 1
+        if query_start_loc is not None:
+            starts = query_start_loc.tolist()
+            spans = [
+                (int(starts[i]), int(starts[i + 1])) for i in range(len(starts) - 1)
+            ]
+        elif seq_lens_cpu is not None:
+            lens = (
+                seq_lens_cpu.tolist()
+                if isinstance(seq_lens_cpu, torch.Tensor)
+                else list(seq_lens_cpu)
+            )
+            spans = []
+            offset = 0
+            for seqlen in lens:
+                seqlen = int(seqlen)
+                spans.append((offset, offset + seqlen))
+                offset += seqlen
+        else:
+            spans = [(0, cu_seqlen)]
+
+        if validate_data:
+            padded_batch = len(spans)
+            if bias is not None:
+                assert bias.dim() == 1 and bias.size(0) == dim
+            if cache_indices is not None:
+                assert cache_indices.dim() == 1 and cache_indices.size(0) == padded_batch
+            if has_initial_state is not None:
+                assert has_initial_state.size() == (padded_batch,)
+                assert conv_states is not None, (
+                    "ERROR: `has_initial_state` is used, which needs also `conv_states`"
+                )
+
+        out_2d = torch.zeros_like(x)
+        for i, (start, end) in enumerate(spans):
+            if end <= start:
+                continue
+            slot = int(cache_indices[i].item()) if cache_indices is not None else i
+            if pad_slot_id is not None and slot == pad_slot_id:
+                continue
+            use_init = (
+                conv_states is not None
+                and has_initial_state is not None
+                and bool(has_initial_state[i].item())
+            )
+            out_2d[:, start:end].copy_(_run_sequence(x[:, start:end], slot, use_init))
+
+        if output_split_size:
+            return (
+                out_2d.reshape(dim // output_split_size, output_split_size, cu_seqlen)
+                .transpose(1, 2)
+                .contiguous()
+            )
+        return out_2d
+
+    if x.dim() == 3:
+        batch, x_dim, seqlen = x.shape
+        if validate_data:
+            assert x_dim == dim
+        out_3d = torch.zeros_like(x)
+        for i in range(batch):
+            if seqlen <= 0:
+                continue
+            slot = int(cache_indices[i].item()) if cache_indices is not None else i
+            if pad_slot_id is not None and slot == pad_slot_id:
+                continue
+            use_init = (
+                conv_states is not None
+                and has_initial_state is not None
+                and bool(has_initial_state[i].item())
+            )
+            out_3d[i].copy_(_run_sequence(x[i], slot, use_init))
+        return out_3d
+
+    raise ValueError(f"Expected 2D or 3D x tensor, got shape {tuple(x.shape)}")
+
+
 class CausalConv1dOp(BaseFusedOp):
     op = "mamba.causal_conv1d_fn"
     # FlyDSL measured 1.1-1.8x Triton on MI355X at Qwen3.5/3.8 GDN prefill shapes.
@@ -723,8 +885,39 @@ class CausalConv1dOp(BaseFusedOp):
     def _torch_compile_forward(self, num_tokens: int) -> None:
         return None
 
-    def forward_native(self, *args, **kwargs):
-        raise NotImplementedError("causal_conv1d_fn has no native implementation")
+    def forward_native(
+        self,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        bias: Union[torch.Tensor, None] = None,
+        conv_states: Optional[torch.Tensor] = None,
+        query_start_loc: Optional[torch.Tensor] = None,
+        seq_lens_cpu: Optional[List[int]] = None,
+        cache_indices: Optional[torch.Tensor] = None,
+        has_initial_state: Optional[torch.Tensor] = None,
+        activation: Optional[str] = "silu",
+        pad_slot_id: int = PAD_SLOT_ID,
+        validate_data: bool = False,
+        block_table: Optional[torch.Tensor] = None,
+        output_split_size: int = 0,
+        **kwargs,
+    ) -> torch.Tensor:
+        return _causal_conv1d_fn_native(
+            x,
+            weight,
+            bias,
+            conv_states=conv_states,
+            query_start_loc=query_start_loc,
+            seq_lens_cpu=seq_lens_cpu,
+            cache_indices=cache_indices,
+            has_initial_state=has_initial_state,
+            activation=activation,
+            pad_slot_id=pad_slot_id,
+            validate_data=validate_data,
+            block_table=block_table,
+            output_split_size=output_split_size,
+            **kwargs,
+        )
 
     def forward_triton(
         self,
@@ -829,10 +1022,10 @@ _CAUSAL_CONV1D_OP = CausalConv1dOp()
 def causal_conv1d_fn(
     x: torch.Tensor,
     weight: torch.Tensor,
-    bias: Union[torch.Tensor, None],
-    conv_states: torch.Tensor,
-    query_start_loc: torch.Tensor,
-    seq_lens_cpu: List[int],
+    bias: Union[torch.Tensor, None] = None,
+    conv_states: Optional[torch.Tensor] = None,
+    query_start_loc: Optional[torch.Tensor] = None,
+    seq_lens_cpu: Optional[List[int]] = None,
     cache_indices: Optional[torch.Tensor] = None,
     has_initial_state: Optional[torch.Tensor] = None,
     activation: Optional[str] = "silu",
@@ -1319,7 +1512,7 @@ def _causal_conv1d_update_kernel(
             )
 
 
-def causal_conv1d_update(
+def _causal_conv1d_update_triton(
     x: torch.Tensor,
     conv_state: torch.Tensor,
     weight: torch.Tensor,
@@ -1547,3 +1740,303 @@ def causal_conv1d_update(
     if unsqueeze:
         out = out.squeeze(-1)
     return out
+
+
+def _causal_conv1d_update_native(
+    x: torch.Tensor,
+    conv_state: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    activation: Union[bool, str, None] = None,
+    cache_seqlens: Optional[torch.Tensor] = None,
+    conv_state_indices: Optional[torch.Tensor] = None,
+    num_accept_tokens: Optional[torch.Tensor] = None,
+    intermediate_conv_window: Optional[torch.Tensor] = None,
+    intermediate_state_indices: Optional[torch.Tensor] = None,
+    retrieve_next_token: Optional[torch.Tensor] = None,
+    retrieve_next_sibling: Optional[torch.Tensor] = None,
+    retrieve_parent_token: Optional[torch.Tensor] = None,
+    pad_slot_id: int = PAD_SLOT_ID,
+    metadata=None,
+    validate_data: bool = False,
+) -> torch.Tensor:
+    """Pure-PyTorch reference implementation of ``causal_conv1d_update``."""
+    if isinstance(activation, bool):
+        activation = "silu" if activation else None
+    elif activation is not None and activation not in ("silu", "swish"):
+        raise ValueError(f"Unsupported activation: {activation!r}")
+    use_silu = activation in ("silu", "swish")
+
+    unsqueeze = x.dim() == 2
+    if unsqueeze:
+        x = x.unsqueeze(-1)
+    batch, dim, seqlen = x.shape
+    _, width = weight.shape
+    raw_state_len = conv_state.shape[-1]
+    hist_len = width - 1
+
+    if validate_data:
+        assert dim == weight.size(0)
+        assert raw_state_len >= hist_len
+        assert dim == conv_state.size(1)
+
+    weight_f32 = weight.to(torch.float32)
+    weight_conv_f32 = weight_f32.unsqueeze(1)
+    bias_f32 = bias.to(torch.float32) if bias is not None else None
+
+    out = torch.zeros_like(x)
+    for i in range(batch):
+        slot = (
+            int(conv_state_indices[i].item())
+            if conv_state_indices is not None
+            else i
+        )
+        if pad_slot_id is not None and slot == pad_slot_id:
+            continue
+
+        x_i = x[i]  # (dim, seqlen)
+        inter_slot = (
+            int(intermediate_state_indices[i].item())
+            if intermediate_state_indices is not None
+            else i
+        )
+
+        if num_accept_tokens is not None:
+            offset = int(num_accept_tokens[i].item()) - 1
+            eff_state_len = hist_len + (seqlen - 1)
+            state_row = conv_state[slot].clone()
+            prior = state_row[:, offset : offset + hist_len]
+            keep = eff_state_len - seqlen
+            shifted = (
+                state_row[:, offset + 1 : offset + 1 + keep]
+                if keep > 0
+                else state_row[:, :0]
+            )
+            new_state = torch.cat([shifted, x_i.to(conv_state.dtype)], dim=-1)
+            if eff_state_len > 0:
+                conv_state[slot, :, :eff_state_len].copy_(new_state)
+        elif cache_seqlens is not None:
+            seql = int(cache_seqlens[i].item())
+            if hist_len > 0:
+                width_idx = (
+                    torch.arange(-hist_len, 0, dtype=torch.long, device=x.device) + seql
+                ) % raw_state_len
+                prior = conv_state[slot].index_select(-1, width_idx).clone()
+            else:
+                prior = conv_state[slot, :, :0].clone()
+            if raw_state_len > 0:
+                copy_idx = (
+                    torch.arange(seqlen, dtype=torch.long, device=x.device) + seql
+                ) % raw_state_len
+                conv_state[slot].index_copy_(-1, copy_idx, x_i.to(conv_state.dtype))
+        else:
+            state_row = conv_state[slot].clone()
+            prior = state_row[:, -hist_len:] if hist_len > 0 else state_row[:, :0]
+            if raw_state_len > 0:
+                new_state = torch.cat(
+                    [state_row, x_i.to(conv_state.dtype)], dim=-1
+                )[:, -raw_state_len:]
+                conv_state[slot].copy_(new_state)
+
+        if retrieve_next_token is not None:
+            next_tok = retrieve_next_token[i].tolist()
+            next_sib = retrieve_next_sibling[i].tolist()
+            parent_idx = [0] * seqlen
+            for t in range(seqlen):
+                nt = int(next_tok[t])
+                if nt != -1:
+                    parent_idx[nt] = t
+                ns = int(next_sib[t])
+                if ns != -1:
+                    parent_idx[ns] = parent_idx[t]
+
+                acc = (
+                    bias_f32.clone()
+                    if bias_f32 is not None
+                    else torch.zeros(dim, dtype=torch.float32, device=x.device)
+                )
+                cur = t
+                for j in range(width):
+                    if cur >= 0:
+                        tok_val = x_i[:, cur]
+                    else:
+                        tok_val = prior[:, hist_len + cur]
+                    if intermediate_conv_window is not None and width - j - 2 >= 0:
+                        intermediate_conv_window[
+                            inter_slot, t, :, width - j - 2
+                        ].copy_(tok_val.to(intermediate_conv_window.dtype))
+                    acc = acc + tok_val.to(torch.float32) * weight_f32[:, width - 1 - j]
+                    if cur > 0:
+                        cur = parent_idx[cur]
+                    else:
+                        cur -= 1
+                if use_silu:
+                    acc = F.silu(acc)
+                out[i, :, t].copy_(acc.to(x.dtype))
+            if retrieve_parent_token is not None:
+                retrieve_parent_token[i, :seqlen].copy_(
+                    torch.tensor(
+                        parent_idx,
+                        dtype=retrieve_parent_token.dtype,
+                        device=retrieve_parent_token.device,
+                    )
+                )
+        else:
+            x_window_f32 = torch.cat(
+                [prior.to(torch.float32), x_i.to(torch.float32)], dim=-1
+            )
+            y = F.conv1d(
+                x_window_f32.unsqueeze(0),
+                weight_conv_f32,
+                bias_f32,
+                padding=0,
+                groups=dim,
+            ).squeeze(0)
+            if use_silu:
+                y = F.silu(y)
+            out[i].copy_(y.to(x.dtype))
+
+            if intermediate_conv_window is not None and hist_len > 0:
+                rows = torch.cat(
+                    [
+                        prior[:, 1:].to(intermediate_conv_window.dtype),
+                        x_i.to(intermediate_conv_window.dtype),
+                    ],
+                    dim=-1,
+                )
+                for t in range(seqlen):
+                    intermediate_conv_window[inter_slot, t].copy_(
+                        rows[:, t : t + hist_len]
+                    )
+
+    if unsqueeze:
+        out = out.squeeze(-1)
+    return out
+
+
+class CausalConv1dUpdateOp(BaseFusedOp):
+    op = "mamba.causal_conv1d_update"
+    priority = (KernelBackend.TRITON,)
+    capabilities = {
+        KernelBackend.TRITON: frozenset(),
+    }
+
+    def _torch_compile_forward(self, num_tokens: int) -> None:
+        return None
+
+    def forward_native(
+        self,
+        x: torch.Tensor,
+        conv_state: torch.Tensor,
+        weight: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+        activation: Union[bool, str, None] = None,
+        cache_seqlens: Optional[torch.Tensor] = None,
+        conv_state_indices: Optional[torch.Tensor] = None,
+        num_accept_tokens: Optional[torch.Tensor] = None,
+        intermediate_conv_window: Optional[torch.Tensor] = None,
+        intermediate_state_indices: Optional[torch.Tensor] = None,
+        retrieve_next_token: Optional[torch.Tensor] = None,
+        retrieve_next_sibling: Optional[torch.Tensor] = None,
+        retrieve_parent_token: Optional[torch.Tensor] = None,
+        pad_slot_id: int = PAD_SLOT_ID,
+        metadata=None,
+        validate_data: bool = False,
+    ) -> torch.Tensor:
+        return _causal_conv1d_update_native(
+            x,
+            conv_state,
+            weight,
+            bias=bias,
+            activation=activation,
+            cache_seqlens=cache_seqlens,
+            conv_state_indices=conv_state_indices,
+            num_accept_tokens=num_accept_tokens,
+            intermediate_conv_window=intermediate_conv_window,
+            intermediate_state_indices=intermediate_state_indices,
+            retrieve_next_token=retrieve_next_token,
+            retrieve_next_sibling=retrieve_next_sibling,
+            retrieve_parent_token=retrieve_parent_token,
+            pad_slot_id=pad_slot_id,
+            metadata=metadata,
+            validate_data=validate_data,
+        )
+
+    def forward_triton(
+        self,
+        x: torch.Tensor,
+        conv_state: torch.Tensor,
+        weight: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+        activation: Union[bool, str, None] = None,
+        cache_seqlens: Optional[torch.Tensor] = None,
+        conv_state_indices: Optional[torch.Tensor] = None,
+        num_accept_tokens: Optional[torch.Tensor] = None,
+        intermediate_conv_window: Optional[torch.Tensor] = None,
+        intermediate_state_indices: Optional[torch.Tensor] = None,
+        retrieve_next_token: Optional[torch.Tensor] = None,
+        retrieve_next_sibling: Optional[torch.Tensor] = None,
+        retrieve_parent_token: Optional[torch.Tensor] = None,
+        pad_slot_id: int = PAD_SLOT_ID,
+        metadata=None,
+        validate_data: bool = False,
+    ) -> torch.Tensor:
+        return _causal_conv1d_update_triton(
+            x,
+            conv_state,
+            weight,
+            bias=bias,
+            activation=activation,
+            cache_seqlens=cache_seqlens,
+            conv_state_indices=conv_state_indices,
+            num_accept_tokens=num_accept_tokens,
+            intermediate_conv_window=intermediate_conv_window,
+            intermediate_state_indices=intermediate_state_indices,
+            retrieve_next_token=retrieve_next_token,
+            retrieve_next_sibling=retrieve_next_sibling,
+            retrieve_parent_token=retrieve_parent_token,
+            pad_slot_id=pad_slot_id,
+            metadata=metadata,
+            validate_data=validate_data,
+        )
+
+
+_CAUSAL_CONV1D_UPDATE_OP = CausalConv1dUpdateOp()
+
+
+def causal_conv1d_update(
+    x: torch.Tensor,
+    conv_state: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    activation: Union[bool, str, None] = None,
+    cache_seqlens: Optional[torch.Tensor] = None,
+    conv_state_indices: Optional[torch.Tensor] = None,
+    num_accept_tokens: Optional[torch.Tensor] = None,
+    intermediate_conv_window: Optional[torch.Tensor] = None,
+    intermediate_state_indices: Optional[torch.Tensor] = None,
+    retrieve_next_token: Optional[torch.Tensor] = None,
+    retrieve_next_sibling: Optional[torch.Tensor] = None,
+    retrieve_parent_token: Optional[torch.Tensor] = None,
+    pad_slot_id: int = PAD_SLOT_ID,
+    metadata=None,
+    validate_data=False,
+) -> torch.Tensor:
+    return _CAUSAL_CONV1D_UPDATE_OP(
+        x,
+        conv_state,
+        weight,
+        bias=bias,
+        activation=activation,
+        cache_seqlens=cache_seqlens,
+        conv_state_indices=conv_state_indices,
+        num_accept_tokens=num_accept_tokens,
+        intermediate_conv_window=intermediate_conv_window,
+        intermediate_state_indices=intermediate_state_indices,
+        retrieve_next_token=retrieve_next_token,
+        retrieve_next_sibling=retrieve_next_sibling,
+        retrieve_parent_token=retrieve_parent_token,
+        pad_slot_id=pad_slot_id,
+        metadata=metadata,
+        validate_data=validate_data,
+    )

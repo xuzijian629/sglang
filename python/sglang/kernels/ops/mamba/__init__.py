@@ -40,6 +40,16 @@ register_kernel(
 register_kernel(
     KernelSpec(
         op="mamba.causal_conv1d_fn",
+        backend=KernelBackend.TORCH,
+        target=(
+            "sglang.kernels.ops.mamba.causal_conv1d_triton:"
+            "_CAUSAL_CONV1D_OP.forward_native"
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="mamba.causal_conv1d_fn",
         backend=KernelBackend.TRITON,
         target=(
             "sglang.kernels.ops.mamba.causal_conv1d_triton:"
