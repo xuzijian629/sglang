@@ -278,7 +278,8 @@ idempotent): while an outer model is compiled, ops switch to their
 compile-safe native path by default (TopK and Fused MoE override
 `_torch_compile_forward()` to keep their bs>1 behavior).
 
-OOT platforms can separately opt an exact operator class into outer compilation:
+OOT platforms can separately opt an operator class (and its subclasses, resolved
+via MRO) into outer compilation:
 
 ```python
 BaseFusedOp.register_oot_forward(Op, eager_forward, platform_key)

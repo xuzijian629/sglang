@@ -316,19 +316,115 @@ def test_oot_registered_forward_wins_over_method(monkeypatch):
     assert _OotOp()(torch.zeros(1)) == "registered"  # registry beats method
 
 
-def test_oot_registration_is_exact_type(monkeypatch):
+def test_oot_registration_resolves_via_mro(monkeypatch):
     _mock_platform(monkeypatch, oot_key="myplat")
-    BaseFusedOp.register_oot_forward(
-        _CudaOnlyPlatformOp, lambda self, x: "oot", "myplat"
-    )
 
-    class _Sub(_CudaOnlyPlatformOp):
+    class _Parent(_CudaOnlyPlatformOp):
         pass
 
-    assert _CudaOnlyPlatformOp()(torch.zeros(1)) == "oot"
-    # Subclasses do not inherit the registered forward (pre-existing
-    # MultiPlatformOp semantics: lookup is by exact type).
-    assert _Sub()(torch.zeros(1)) == "native"
+    class _Child(_Parent):
+        pass
+
+    class _GrandChild(_Child):
+        pass
+
+    BaseFusedOp.register_oot_forward(
+        _Parent, lambda self, x: f"parent:{type(self).__name__}", "myplat"
+    )
+    assert _Parent()(torch.zeros(1)) == "parent:_Parent"
+    assert _Child()(torch.zeros(1)) == "parent:_Child"
+    assert _GrandChild()(torch.zeros(1)) == "parent:_GrandChild"
+
+    # A closer subclass registration overrides the parent registration.
+    BaseFusedOp.register_oot_forward(
+        _Child, lambda self, x: f"child:{type(self).__name__}", "myplat"
+    )
+    assert _Parent()(torch.zeros(1)) == "parent:_Parent"
+    assert _Child()(torch.zeros(1)) == "child:_Child"
+    assert _GrandChild()(torch.zeros(1)) == "child:_GrandChild"
+
+    # Exact-class registration takes highest precedence.
+    BaseFusedOp.register_oot_forward(
+        _GrandChild, lambda self, x: f"grandchild:{type(self).__name__}", "myplat"
+    )
+    assert _Parent()(torch.zeros(1)) == "parent:_Parent"
+    assert _Child()(torch.zeros(1)) == "child:_Child"
+    assert _GrandChild()(torch.zeros(1)) == "grandchild:_GrandChild"
+
+
+def test_oot_compile_registration_resolves_via_mro(monkeypatch):
+    _mock_platform(monkeypatch, oot_key="myplat")
+
+    class _Parent(_OotTensorOp):
+        pass
+
+    class _Child(_Parent):
+        pass
+
+    class _GrandChild(_Child):
+        pass
+
+    BaseFusedOp.register_oot_forward(_Parent, forward_myplat, "myplat")
+    BaseFusedOp.register_oot_compile_forward(_Parent, forward_myplat_compile, "myplat")
+
+    x = torch.tensor([1.0, 2.0])
+    child = _Child()
+    grandchild = _GrandChild()
+    # Both eager and compile inherit _Parent's registrations.
+    torch.testing.assert_close(child(x), x + 1)
+    torch.testing.assert_close(grandchild(x), x + 1)
+    child.enter_torch_compile(num_tokens=1)
+    grandchild.enter_torch_compile(num_tokens=1)
+    torch.testing.assert_close(child(x), x + 2)
+    torch.testing.assert_close(grandchild(x), x + 2)
+    child.leave_torch_compile()
+    grandchild.leave_torch_compile()
+    torch.testing.assert_close(child(x), x + 1)
+
+    # Exact subclass compile registration overrides parent compile registration
+    # without affecting _Parent or eager dispatch.
+    BaseFusedOp.register_oot_compile_forward(
+        _Child, lambda self, x, *, scale=1: x * scale + 10 * self.offset, "myplat"
+    )
+    parent = _Parent()
+    child2 = _Child()
+    grandchild2 = _GrandChild()
+    for op, expected in ((parent, x + 2), (child2, x + 10), (grandchild2, x + 10)):
+        op.enter_torch_compile(num_tokens=1)
+        torch.testing.assert_close(op(x), expected)
+        op.leave_torch_compile()
+        torch.testing.assert_close(op(x), x + 1)
+
+
+def test_oot_unregistered_hierarchy_falls_back_to_native(monkeypatch):
+    _mock_platform(monkeypatch, oot_key="myplat")
+
+    class _RegisteredParent(_OotTensorOp):
+        pass
+
+    class _UnregisteredParent(_OotTensorOp):
+        pass
+
+    class _UnregisteredChild(_UnregisteredParent):
+        pass
+
+    BaseFusedOp.register_oot_forward(_RegisteredParent, forward_myplat, "myplat")
+    BaseFusedOp.register_oot_compile_forward(
+        _RegisteredParent, forward_myplat_compile, "myplat"
+    )
+    # Registering under another platform key must not match active "myplat".
+    BaseFusedOp.register_oot_forward(_UnregisteredParent, forward_myplat, "other")
+    BaseFusedOp.register_oot_compile_forward(
+        _UnregisteredParent, forward_myplat_compile, "other"
+    )
+
+    x = torch.tensor([1.0, 2.0])
+    for op in (_UnregisteredParent(), _UnregisteredChild()):
+        torch.testing.assert_close(op(x), x - 1)
+        op.enter_torch_compile(num_tokens=1)
+        torch.testing.assert_close(op(x), x - 1)
+        op.leave_torch_compile()
+        torch.testing.assert_close(op(x), x - 1)
 
 
 def test_oot_registered_bound_method_receives_op_instance(monkeypatch, _compiler_state):

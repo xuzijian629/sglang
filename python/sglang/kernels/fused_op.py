@@ -389,11 +389,14 @@ class BaseFusedOp(nn.Module, ABC):
 
     @classmethod
     def register_oot_forward(cls, op_cls: type, fn: Callable, platform_key: str):
-        """Register an OOT forward implementation for a specific op class and
-        platform. ``fn`` receives the op instance as ``self`` and takes
-        precedence over ``forward_<platform_key>`` methods on that exact class.
-        Model compilation uses :meth:`_torch_compile_forward` unless a separate
-        OOT compile function is registered.
+        """Register an OOT forward implementation for an op class and platform.
+
+        ``fn`` receives the op instance as ``self`` and takes precedence over
+        ``forward_<platform_key>`` methods. Lookup walks ``type(self).__mro__``
+        (most specific class wins), so subclasses inherit a parent registration
+        unless a closer class registers its own override. Model compilation uses
+        :meth:`_torch_compile_forward` unless a separate OOT compile function is
+        registered.
         """
         cls._oot_forward_registry.setdefault(platform_key, {})[op_cls] = fn
 
@@ -405,9 +408,10 @@ class BaseFusedOp(nn.Module, ABC):
 
         ``fn`` must accept the op instance as its first argument and have the
         same signature and behavior as the eager implementation.
-        :meth:`enter_torch_compile` selects it for exactly ``op_cls`` on the
-        active OOT platform, before calling the subclass's
-        :meth:`_torch_compile_forward`. Eager registration is independent.
+        :meth:`enter_torch_compile` resolves it along ``type(self).__mro__``
+        (most specific class wins) on the active OOT platform, before calling
+        the subclass's :meth:`_torch_compile_forward`. Eager registration is
+        independent.
 
         Dynamo traces the function's body as part of the model compilation;
         unsupported operations still fail with ``fullgraph=True``.
@@ -415,6 +419,22 @@ class BaseFusedOp(nn.Module, ABC):
         function is stored on the instance until :meth:`leave_torch_compile`.
         """
         cls._oot_compile_forward_registry.setdefault(platform_key, {})[op_cls] = fn
+
+    @staticmethod
+    def _lookup_oot_registry(
+        registry: Mapping[str, Mapping[type, Callable]],
+        op_cls: type,
+        platform_key: str,
+    ) -> Optional[Callable]:
+        """Return the most specific OOT registration for ``op_cls`` via MRO."""
+        platform_registry = registry.get(platform_key)
+        if not platform_registry:
+            return None
+        for klass in op_cls.__mro__:
+            fn = platform_registry.get(klass)
+            if fn is not None:
+                return fn
+        return None
 
     def __init__(self) -> None:
         super().__init__()
@@ -588,7 +608,9 @@ class BaseFusedOp(nn.Module, ABC):
         # 3) OOT platform override.
         oot_key = _oot_dispatch_key()
         if oot_key is not None:
-            registered = self._oot_forward_registry.get(oot_key, {}).get(type(self))
+            registered = self._lookup_oot_registry(
+                self._oot_forward_registry, type(self), oot_key
+            )
             if registered is not None:
                 # A registered method may belong to another instance. Extract
                 # its function so this op is passed as self when it is called.
@@ -677,7 +699,9 @@ class BaseFusedOp(nn.Module, ABC):
         self._original_forward_method = self._forward_method
         oot_key = _oot_dispatch_key()
         registered = (
-            self._oot_compile_forward_registry.get(oot_key, {}).get(type(self))
+            self._lookup_oot_registry(
+                self._oot_compile_forward_registry, type(self), oot_key
+            )
             if oot_key is not None
             else None
         )
