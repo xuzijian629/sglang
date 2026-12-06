@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+import sglang.srt.platforms as _platforms
+from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.ops.attention.metadata import (
     draft_extend_set_metadata,
     normal_decode_set_metadata,
@@ -75,7 +77,158 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
 
-from sgl_kernel import merge_state_v2
+_sgl_kernel_merge_state_v2 = None
+
+
+def _get_sgl_kernel_merge_state_v2():
+    global _sgl_kernel_merge_state_v2
+    if _sgl_kernel_merge_state_v2 is None:
+        from sgl_kernel import merge_state_v2
+
+        _sgl_kernel_merge_state_v2 = merge_state_v2
+    return _sgl_kernel_merge_state_v2
+
+
+class FlashAttnVarlenFuncOp(BaseFusedOp):
+    """Fused-op seam for ``flash_attn_varlen_func`` kernel invocations.
+
+    On CUDA/in-tree platforms, delegates directly to the resolved per-version
+    kernel in ``fa_kernels`` (or lazily imports FA3/FA4 when constructed
+    standalone). Out-of-tree platforms can register a custom implementation via
+    ``BaseFusedOp.register_oot_forward(FlashAttnVarlenFuncOp, fn, key)``.
+    """
+
+    def __init__(
+        self,
+        fa_impl_ver: int = 3,
+        fa_kernels: Optional[dict[int, tuple]] = None,
+    ) -> None:
+        super().__init__()
+        self.fa_impl_ver = fa_impl_ver
+        self._fa_kernels = fa_kernels
+
+    def _resolve_kernel(self, ver: int):
+        if self._fa_kernels is not None and ver in self._fa_kernels:
+            return self._fa_kernels[ver][0]
+        if ver == 3:
+            from sglang.kernels.ops.attention.flash_attention_v3 import (
+                flash_attn_varlen_func,
+            )
+
+            return flash_attn_varlen_func
+        if ver == 4:
+            from sglang.kernels.ops.attention.flash_attention_v4 import (
+                flash_attn_varlen_func,
+            )
+
+            return flash_attn_varlen_func
+        raise ValueError(f"Invalid fa_impl_ver: {ver}")
+
+    def forward_native(self, *args, ver: Optional[int] = None, **kwargs):
+        resolved_ver = self.fa_impl_ver if ver is None else ver
+        return self._resolve_kernel(resolved_ver)(*args, **kwargs)
+
+    def forward_cuda(self, *args, ver: Optional[int] = None, **kwargs):
+        return self.forward_native(*args, ver=ver, **kwargs)
+
+
+class FlashAttnWithKvcacheOp(BaseFusedOp):
+    """Fused-op seam for ``flash_attn_with_kvcache`` kernel invocations.
+
+    On CUDA/in-tree platforms, delegates directly to the resolved per-version
+    kernel in ``fa_kernels`` (or lazily imports FA3/FA4 when constructed
+    standalone). Out-of-tree platforms can register a custom implementation via
+    ``BaseFusedOp.register_oot_forward(FlashAttnWithKvcacheOp, fn, key)``.
+    """
+
+    def __init__(
+        self,
+        fa_impl_ver: int = 3,
+        fa_kernels: Optional[dict[int, tuple]] = None,
+    ) -> None:
+        super().__init__()
+        self.fa_impl_ver = fa_impl_ver
+        self._fa_kernels = fa_kernels
+
+    def _resolve_kernel(self, ver: int):
+        if self._fa_kernels is not None and ver in self._fa_kernels:
+            return self._fa_kernels[ver][1]
+        if ver == 3:
+            from sglang.kernels.ops.attention.flash_attention_v3 import (
+                flash_attn_with_kvcache,
+            )
+
+            return flash_attn_with_kvcache
+        if ver == 4:
+            from sglang.kernels.ops.attention.flash_attention_v4 import (
+                flash_attn_with_kvcache,
+            )
+
+            return flash_attn_with_kvcache
+        raise ValueError(f"Invalid fa_impl_ver: {ver}")
+
+    def forward_native(self, *args, ver: Optional[int] = None, **kwargs):
+        resolved_ver = self.fa_impl_ver if ver is None else ver
+        return self._resolve_kernel(resolved_ver)(*args, **kwargs)
+
+    def forward_cuda(self, *args, ver: Optional[int] = None, **kwargs):
+        return self.forward_native(*args, ver=ver, **kwargs)
+
+
+class MergeStateV2Op(BaseFusedOp):
+    """Fused-op seam for ``merge_state_v2`` (cascade / suffix attention merge).
+
+    On CUDA/HIP/MUSA platforms, dispatches to ``sgl_kernel.merge_state_v2``
+    (lazily imported on first use so the module imports cleanly without
+    ``sgl_kernel``). Out-of-tree platforms can register a custom implementation
+    via ``BaseFusedOp.register_oot_forward(MergeStateV2Op, fn, key)`` or rely
+    on the pure-PyTorch ``forward_native`` fallback.
+    """
+
+    def forward_native(
+        self,
+        o: torch.Tensor,
+        s_a: torch.Tensor,
+        o_exp: torch.Tensor,
+        s_b: torch.Tensor,
+    ):
+        p_lse = torch.where(torch.isposinf(s_a), float("-inf"), s_a).float()
+        s_lse = torch.where(torch.isposinf(s_b), float("-inf"), s_b).float()
+        max_lse = torch.maximum(p_lse, s_lse)
+        both_neg_inf = torch.isneginf(max_lse)
+        safe_max = torch.where(both_neg_inf, 0.0, max_lse)
+        p_exp = torch.exp(p_lse - safe_max)
+        s_exp = torch.exp(s_lse - safe_max)
+        out_se = p_exp + s_exp
+        out_lse = torch.where(
+            both_neg_inf, float("-inf"), torch.log(out_se) + max_lse
+        ).to(s_a.dtype)
+        safe_se = torch.where(both_neg_inf, 1.0, out_se)
+        p_scale = (p_exp / safe_se).unsqueeze(-1)
+        s_scale = (s_exp / safe_se).unsqueeze(-1)
+        out = (o.float() * p_scale + o_exp.float() * s_scale).to(o.dtype)
+        return out, out_lse
+
+    def forward_cuda(
+        self,
+        o: torch.Tensor,
+        s_a: torch.Tensor,
+        o_exp: torch.Tensor,
+        s_b: torch.Tensor,
+    ):
+        return _get_sgl_kernel_merge_state_v2()(o, s_a, o_exp, s_b)
+
+    def forward_musa(
+        self,
+        o: torch.Tensor,
+        s_a: torch.Tensor,
+        o_exp: torch.Tensor,
+        s_b: torch.Tensor,
+    ):
+        return _get_sgl_kernel_merge_state_v2()(o, s_a, o_exp, s_b)
+
+
+_MERGE_STATE_V2 = MergeStateV2Op()
 
 
 def _load_fa4_kernels(device_capability):
@@ -336,14 +489,21 @@ class FlashAttentionBackend(AttentionBackend):
         # Absorbed MLA is wider too but is a native FA3 path. _ver_for routes
         # per layer; this attribute covers the model-level init decisions.
         model_head_dim = model_runner.model_config.head_dim
-        self.fa3_upgrades_to_fa4 = (
-            self.fa_impl_ver == 3 and not self.use_mla and model_head_dim > 256
-        )
+        self.fa3_upgrades_to_fa4 = self._should_upgrade_to_fa4(model_head_dim)
         self._anchor_window_cache = {}
         self._anchor_first_layer = {}
-        device_capability = get_device_capability()
+        if _platforms.current_platform.is_out_of_tree():
+            try:
+                cap = _platforms.current_platform.get_device_capability()
+            except NotImplementedError:
+                cap = None
+            device_capability = (cap.major, cap.minor) if cap is not None else (0, 0)
+        else:
+            device_capability = get_device_capability()
         self.device_capability = device_capability
-        if self.fa3_upgrades_to_fa4 and device_capability[0] < 9:
+        if self.fa3_upgrades_to_fa4 and (
+            device_capability[0] is None or device_capability[0] < 9
+        ):
             raise ValueError(
                 f"The fa3 backend runs head_dim {model_head_dim} layers on FA4, "
                 "which requires SM90 or newer for paged KV cache. "
@@ -378,6 +538,13 @@ class FlashAttentionBackend(AttentionBackend):
                 "Use a BF16 or fp8_e4m3 KV cache."
             )
         self._init_flash_attention_functions(device_capability)
+        self._flash_attn_varlen_op = FlashAttnVarlenFuncOp(
+            self.fa_impl_ver, getattr(self, "_fa_kernels", None)
+        )
+        self._flash_attn_with_kvcache_op = FlashAttnWithKvcacheOp(
+            self.fa_impl_ver, getattr(self, "_fa_kernels", None)
+        )
+        self._merge_state_v2_op = MergeStateV2Op()
 
         # Store head info for precomputing FA3 scheduler metadata
         self.head_dim = model_runner.model_config.head_dim
@@ -447,7 +614,29 @@ class FlashAttentionBackend(AttentionBackend):
             _should_disable_scheduler_metadata_precompute()
         )
 
+    def _should_upgrade_to_fa4(
+        self, head_dim: int, *, needs_fa4: bool = False
+    ) -> bool:
+        """Whether an FA3 backend should route a layer of ``head_dim`` to FA4.
+
+        On CUDA, FA3 kernels stop at head_dim 256 and image masks exist only in
+        FA4. Out-of-tree platforms and subclasses whose FA3 kernels cover all
+        head dimensions can override this hook.
+        """
+        if _platforms.current_platform.is_out_of_tree():
+            return False
+        return (
+            self.fa_impl_ver == 3
+            and not self.use_mla
+            and (needs_fa4 or head_dim > 256)
+        )
+
     def _init_flash_attention_functions(self, device_capability):
+        if _platforms.current_platform.is_out_of_tree():
+            self._get_scheduler_metadata = None
+            self._get_fa_runtime_policy = None
+            self._fa_kernels = {}
+            return
         if self.fa_impl_ver == 3:
             from sgl_fa3 import get_scheduler_metadata
 
@@ -472,9 +661,17 @@ class FlashAttentionBackend(AttentionBackend):
             raise ValueError(f"Invalid version: {self.fa_impl_ver=}")
 
     # Every kernel call goes through these two with the layer's version from
-    # _ver_for; a subclass swaps the FA build in self._fa_kernels.
+    # _ver_for; a subclass swaps the FA build in self._fa_kernels, or an OOT
+    # platform registers implementations on FlashAttnVarlenFuncOp /
+    # FlashAttnWithKvcacheOp via BaseFusedOp.register_oot_forward.
     def flash_attn_varlen_func(self, *args, ver: int, **kwargs):
-        return self._fa_kernels[ver][0](*args, **kwargs)
+        op = getattr(self, "_flash_attn_varlen_op", None)
+        if op is None:
+            op = self._flash_attn_varlen_op = FlashAttnVarlenFuncOp(
+                getattr(self, "fa_impl_ver", ver),
+                getattr(self, "_fa_kernels", None),
+            )
+        return op(*args, ver=ver, **kwargs)
 
     def flash_attn_with_kvcache(self, *args, ver: int, **kwargs):
         # The FP8 k/v descales are one per-layer scalar expanded over the request
@@ -489,15 +686,19 @@ class FlashAttentionBackend(AttentionBackend):
             if k_descale.shape[0] != batch:
                 kwargs["k_descale"] = k_descale[:1].expand(batch, -1)
                 kwargs["v_descale"] = kwargs["v_descale"][:1].expand(batch, -1)
-        return self._fa_kernels[ver][1](*args, **kwargs)
+        op = getattr(self, "_flash_attn_with_kvcache_op", None)
+        if op is None:
+            op = self._flash_attn_with_kvcache_op = FlashAttnWithKvcacheOp(
+                getattr(self, "fa_impl_ver", ver),
+                getattr(self, "_fa_kernels", None),
+            )
+        return op(*args, ver=ver, **kwargs)
 
     def _ver_for(self, layer: RadixAttention, *, needs_fa4: bool = False) -> int:
         # FA3 kernels stop at head_dim 256; image masks exist only in FA4.
         # Absorbed MLA reports head_dim 576 but runs FA3 at 64 + qv 512.
-        if (
-            self.fa_impl_ver == 3
-            and not self.use_mla
-            and (needs_fa4 or max(layer.head_dim, layer.v_head_dim) > 256)
+        if self._should_upgrade_to_fa4(
+            max(layer.head_dim, layer.v_head_dim), needs_fa4=needs_fa4
         ):
             return 4
         return self.fa_impl_ver
@@ -2284,6 +2485,7 @@ class FlashAttentionBackend(AttentionBackend):
                     softmax_lse.T.contiguous(),
                     o_expand,
                     softmax_lse_expand.T.contiguous(),
+                    merge_op=getattr(self, "_merge_state_v2_op", None),
                 )
             else:
                 o = result
@@ -2467,6 +2669,7 @@ class FlashAttentionBackend(AttentionBackend):
                             softmax_lse.T.contiguous(),
                             o_expand,
                             softmax_lse_expand.T.contiguous(),
+                            merge_op=getattr(self, "_merge_state_v2_op", None),
                         )
                     else:
                         o = result
@@ -2805,7 +3008,7 @@ class FlashAttentionBackend(AttentionBackend):
                             ver,
                         )
                     )
-                    o, _ = merge_state_v2(
+                    o, _ = getattr(self, "_merge_state_v2_op", _MERGE_STATE_V2)(
                         o,
                         softmax_lse.T.contiguous(),
                         o_expand,
@@ -2874,7 +3077,7 @@ class FlashAttentionBackend(AttentionBackend):
                         ver=ver,
                     )
                 )
-                o, _ = merge_state_v2(
+                o, _ = getattr(self, "_merge_state_v2_op", _MERGE_STATE_V2)(
                     o,
                     softmax_lse.T.contiguous(),
                     o_expand,
@@ -4060,5 +4263,8 @@ def draft_decode_set_expand_metadata(
 #   block_table_local  : shape[local_virtual_batches, pages_per_local_batch]
 # TODO(hebiao064): remove this once we have a better way to handle the merge_state_v2 torch.compile issue
 @torch._dynamo.disable()
-def merge_state_v2_wrapper(o, s_a, o_exp, s_b):
-    return merge_state_v2(o, s_a, o_exp, s_b)
+def merge_state_v2_wrapper(
+    o, s_a, o_exp, s_b, *, merge_op: Optional[MergeStateV2Op] = None
+):
+    op = _MERGE_STATE_V2 if merge_op is None else merge_op
+    return op(o, s_a, o_exp, s_b)
